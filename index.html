@@ -45,7 +45,7 @@ header .sp{flex:1}
 input.ctl{cursor:text;font-size:16px}input[type=date].ctl{cursor:pointer;font-size:14px}
 .search{flex:1 1 180px;max-width:260px}
 .primary{background:var(--orange);color:#fff;border-color:var(--orange);font-weight:600;padding:0 14px}.primary:hover{background:#c2410c;border-color:#c2410c}
-.right{margin-left:auto;display:flex;gap:10px;align-items:center}.count{color:var(--sub);white-space:nowrap}
+.right{margin-left:auto;display:flex;gap:10px;align-items:center}.saving{font-size:12px;color:var(--sub);white-space:nowrap;transition:color .2s}.saving.on{color:var(--orange)}.count{color:var(--sub);white-space:nowrap}
 
 /* segmented switch with a sliding thumb */
 .seg{position:relative;display:grid;grid-template-columns:repeat(var(--n,3),minmax(0,1fr));padding:3px;border-radius:999px;background:var(--track);isolation:isolate}
@@ -171,7 +171,7 @@ select.ns-open{border-color:var(--orange)!important;box-shadow:0 0 0 3px rgba(23
   <button class="ctl" id="today">Today</button>
   <div class="seg roles" id="roles" role="group" aria-label="Filter by role"></div>
   <input class="ctl search" type="search" id="q" placeholder="Search people..." aria-label="Search people">
-  <div class="right"><span class="count" id="count"></span><button class="ctl primary hide" id="bulk">Mark rest free</button></div>
+  <div class="right"><span class="saving" id="saving" aria-live="polite"></span><span class="count" id="count"></span><button class="ctl primary hide" id="bulk">Mark rest free</button></div>
 </div>
 
 <main>
@@ -225,7 +225,7 @@ let token=store.get('yt4b-avail-token'),canEdit=true;
 let people=[],day={},lastBy=null,lastAt=null;
 let date=todayKey(),q='',role='all';
 let loaded=false,listKey='',poll=null,reqSeq=0;
-const pending={};let writing=false;
+const pending={},inflight={};let writing=false,editSeq=0,flushTimer=null;
 
 /* theme */
 const R=document.documentElement;
@@ -250,7 +250,7 @@ const rolesOf=p=>Array.isArray(p.roles)?p.roles:[];
 const isLead=p=>rolesOf(p).includes('lead');
 const isEditor=p=>rolesOf(p).includes('editor')||!isLead(p);
 const ord=p=>typeof p.order==='number'?p.order:1e15;
-const markOf=id=>{const m={...(day[id]||{}),...(pending[id]||{})};return{s:['free','busy','leave'].includes(m.s)?m.s:null,t:['full','first','second'].includes(m.t)?m.t:null,c:typeof m.c==='string'?m.c:'',n:typeof m.n==='string'?m.n:''}};
+const markOf=id=>{const m={...(day[id]||{}),...(inflight[id]||{}),...(pending[id]||{})};return{s:['free','busy','leave'].includes(m.s)?m.s:null,t:['full','first','second'].includes(m.t)?m.t:null,c:typeof m.c==='string'?m.c:'',n:typeof m.n==='string'?m.n:''}};
 const byOrder=(a,b)=>ord(a)-ord(b)||a.name.localeCompare(b.name);
 
 function segHTML(kind,id,name,opts){
@@ -323,28 +323,41 @@ function applyDay(j,forDate){
   day=j.marks&&typeof j.marks==='object'?j.marks:{};
   lastBy=j.lastBy||null;lastAt=j.lastAt||null;loaded=true;render();
 }
+const busyNow=()=>writing||Object.keys(pending).length>0||Object.keys(inflight).length>0;
+function saveState(){const el=$('saving');if(!el)return;const b=busyNow();el.textContent=b?'Saving…':'All changes saved';el.classList.toggle('on',b)}
 async function load(quiet){
-  const d=date,seq=++reqSeq;
-  try{const j=await api('getDay',{date:d});if(seq===reqSeq&&!writing&&!Object.keys(pending).length)applyDay(j,d);if(!quiet)notice('')}
+  const d=date,seq=++reqSeq,es=editSeq;
+  try{const j=await api('getDay',{date:d});
+    /* ignore a refresh that started before your latest click, or while a save is still going */
+    if(seq===reqSeq&&es===editSeq&&!busyNow())applyDay(j,d);if(!quiet)notice('')}
   catch(e){if(e.message!=='auth'){loaded=true;render();notice(e.message==='config'?'The site is not connected to its Google Sheet yet (config.js).':"Couldn't load availability. Check your connection.")}}
 }
 async function flush(){
-  if(writing)return;const ids=Object.keys(pending);if(!ids.length)return;
-  writing=true;const d=date,batch={};ids.forEach(id=>{batch[id]=pending[id]});
+  clearTimeout(flushTimer);flushTimer=null;
+  if(writing)return;const ids=Object.keys(pending);if(!ids.length){saveState();return}
+  writing=true;const d=date,es=editSeq,batch={};
+  ids.forEach(id=>{batch[id]=pending[id];inflight[id]=pending[id];delete pending[id]});saveState();
   try{const j=await api('setMarks',{date:d,marks:batch});
-    ids.forEach(id=>{if(pending[id]===batch[id])delete pending[id]});
-    if(!Object.keys(pending).length)applyDay(j,d);notice('');
-  }catch(e){if(e.message!=='auth')notice("Couldn't save that change. Check your connection and try again.");ids.forEach(id=>delete pending[id]);render()}
-  writing=false;if(Object.keys(pending).length)flush();
+    if(d===date)ids.forEach(id=>{day[id]={...(day[id]||{}),...batch[id]}});
+    ids.forEach(id=>{if(inflight[id]===batch[id])delete inflight[id]});
+    writing=false;
+    if(es===editSeq&&!busyNow())applyDay(j,d);else render();
+    notice('');
+  }catch(e){
+    ids.forEach(id=>{if(inflight[id]===batch[id])delete inflight[id]});writing=false;
+    if(e.message!=='auth')notice("Couldn't save the last change. Check your connection and click it again.");render()}
+  saveState();if(Object.keys(pending).length)flush();
 }
-function setMark(id,patch){const c=markOf(id);pending[id]={s:c.s,t:c.t,c:c.c,n:c.n,...patch};render();flush()}
+/* show the click instantly, then save; quick clicks are grouped into one save */
+function setMark(id,patch){const c=markOf(id);pending[id]={s:c.s,t:c.t,c:c.c,n:c.n,...patch};editSeq++;render();saveState();
+  clearTimeout(flushTimer);flushTimer=setTimeout(flush,350)}
 const noteTimers={};
 function saveNote(el){const id=el.dataset.note;clearTimeout(noteTimers[id]);delete noteTimers[id];if(markOf(id).n!==el.value)setMark(id,{n:el.value})}
 document.addEventListener('change',e=>{const el=e.target;if(el.classList?.contains('chan')){setMark(el.dataset.chan,{c:el.value});el.blur()}});
 document.addEventListener('input',e=>{const el=e.target;if(el.classList?.contains('nbox')){const id=el.dataset.note;clearTimeout(noteTimers[id]);noteTimers[id]=setTimeout(()=>saveNote(el),800)}});
 document.addEventListener('focusout',e=>{const el=e.target;if(el.classList?.contains('nbox')&&noteTimers[el.dataset.note])saveNote(el)});
 document.addEventListener('keydown',e=>{const el=e.target;if(el.classList?.contains('nbox')&&e.key==='Enter'){saveNote(el);el.blur()}});
-function go(k){if(!k||k===date)return;date=k;Object.keys(pending).forEach(i=>delete pending[i]);loaded=false;listKey='';render();load()}
+function go(k){if(!k||k===date)return;if(Object.keys(pending).length)flush();date=k;Object.keys(inflight).forEach(i=>delete inflight[i]);loaded=false;listKey='';render();load()}
 async function peopleCall(action,body){try{const j=await api(action,body);people=j.people||people;render()}catch(e){if(e.message!=='auth')notice("Couldn't update the people list.")}}
 
 document.addEventListener('click',e=>{
@@ -355,7 +368,7 @@ document.addEventListener('click',e=>{
   else if(t.dataset.role){role=t.dataset.role;render()}
   else if(t.dataset.rm){if(t.dataset.armed){peopleCall('removePerson',{id:t.dataset.rm})}
     else{t.dataset.armed='1';t.textContent='Confirm remove';setTimeout(()=>{if(t.isConnected){delete t.dataset.armed;t.textContent='Remove'}},4000)}}
-  else if(t.id==='bulk'){document.querySelectorAll('#list .row').forEach(r=>{const id=r.dataset.id;{const m=markOf(id);if(!m.s)pending[id]={s:'free',t:'full',c:m.c,n:m.n}}});render();flush()}
+  else if(t.id==='bulk'){document.querySelectorAll('#list .row').forEach(r=>{const id=r.dataset.id;{const m=markOf(id);if(!m.s)pending[id]={s:'free',t:'full',c:m.c,n:m.n}}});editSeq++;render();saveState();flush()}
 });
 $('prev').onclick=()=>go(shift(date,-1));$('next').onclick=()=>go(shift(date,1));$('today').onclick=()=>go(todayKey());
 $('date').onchange=e=>go(e.target.value);
